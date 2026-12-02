@@ -3,6 +3,7 @@
 import { Sat } from './sat.mjs';
 
 const TRUE = -1, FALSE = -2;
+const NOY = true;
 
 export function buildSat(p, cells) {
   const { w, h } = p;
@@ -20,7 +21,7 @@ export function buildSat(p, cells) {
       lo[i] = pre; pre += b[i] + 1;
       hi[i] = n - suf[i] - (k - 1 - i);
       xb[i] = nv; nv += Math.max(0, hi[i] - lo[i]); // X(i,s) for s in lo+1..hi
-      yb[i] = nv; nv += hi[i] + b[i] - lo[i]; // Y(i,c) for c in lo..hi+b-1
+      yb[i] = nv; if (!NOY) nv += hi[i] + b[i] - lo[i]; // Y(i,c) for c in lo..hi+b-1
       sb[i] = nv; nv += hi[i] - lo[i] + 1; // S(i,s): start == s
     }
     return { lo, hi, xb, yb, sb };
@@ -50,8 +51,13 @@ export function buildSat(p, cells) {
         if (s + b[i] < n) add(sv ^ 1, 2 * ln.cell(s + b[i]) + 1);
       }
       for (let c = lo[i]; c <= hi[i] + b[i] - 1; c++) {
-        const y = 2 * (yb[i] + c - lo[i]);
         const A = X(i, c - b[i] + 1), B = X(i, c + 1);
+        if (NOY) {
+          add(neg(A), B, 2 * ln.cell(c)); // block i must cover c
+          for (let s2 = Math.max(lo[i], c - b[i] + 1); s2 <= Math.min(hi[i], c); s2++) cover[c].push(2 * (sb[i] + s2 - lo[i]));
+          continue;
+        }
+        const y = 2 * (yb[i] + c - lo[i]);
         add(y ^ 1, A); add(y ^ 1, neg(B)); add(y, neg(A), B);
         add(y ^ 1, 2 * ln.cell(c));
         cover[c].push(y);

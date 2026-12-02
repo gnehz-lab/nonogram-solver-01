@@ -15,7 +15,7 @@ export function parse(text) {
 }
 
 
-class Solver {
+export class Solver {
   constructor(p) {
     const { w, h } = p;
     this.w = w; this.h = h;
@@ -174,67 +174,113 @@ class Solver {
 
 }
 
-// variants of the BP guidance, tried in turn
-const VARIANTS = [
-  { iters: 30, damp: 0.3, scale: 1 },
-  { iters: 60, damp: 0.5, scale: 10 },
-  { iters: 40, damp: 0.7, scale: 3 },
-  { iters: 80, damp: 0.3, scale: 30 },
-  { iters: 50, damp: 0.6, scale: 1 },
-  { iters: 25, damp: 0.0, scale: 100 },
+// attempt configurations, tried in turn (type 'd': decimate with BP + exact line solving, then CDCL on the rest;
+// type 'p': plain BP-guided CDCL). `b` is the CDCL propagation budget of the attempt.
+export const VARIANTS = [
+  { t: 'd', it0: 100, it1: 10, frac: 0.05, stop: 0.3, damp: 0.3, b: 3e6 },
+  { t: 'd', it0: 100, it1: 10, frac: 0.1, stop: 0, damp: 0.3, b: 1e6 },
+  { t: 'd', it0: 100, it1: 30, frac: 0.02, stop: 0, damp: 0.5, b: 1e6 },
+  { t: 'd', it0: 100, it1: 30, frac: 0.02, stop: 0.3, damp: 0.5, b: 2e6 },
+  { t: 'd', it0: 100, it1: 10, frac: 0.1, stop: 0.3, damp: 0.3, b: 2e6 },
+  { t: 'd', it0: 100, it1: 30, frac: 0.1, stop: 0.3, damp: 0.3, b: 2e6 },
+  { t: 'd', it0: 100, it1: 10, frac: 0.02, stop: 0, damp: 0.3, b: 1e6 },
+  { t: 'p', iters: 300, damp: 0.3, scale: 1, b: 4e6 },
+  { t: 'd', it0: 100, it1: 10, frac: 0.05, stop: 0.3, damp: 0.3, b: 12e6 },
 ];
 
-function checkModel(p, g) { return true; }
-
-class Job {
+export class Job {
   constructor(text) {
     this.p = parse(text);
     this.done = false; this.grid = null;
-    const ls = new Solver(this.p);
+    this.ls = new Solver(this.p);
+    const ls = this.ls;
     for (let i = 0; i < ls.L; i++) ls.push(i);
     const ok = ls.propagate();
-    this.cells = ls.cell;
-    this.unknown = 0;
-    for (let c = 0; c < ls.N; c++) if (!this.cells[c]) this.unknown++;
-    if (ok && this.unknown === 0) { this.done = true; this.grid = this.cells; }
+    this.root = ls.tl;
+    this.unknown = ls.N - ls.tl;
+    if (ok && this.unknown === 0) { this.done = true; this.grid = ls.cell; }
     this.attempts = 0; this.props = 0;
   }
-  attempt(variant, budget) {
-    const v = VARIANTS[variant % VARIANTS.length];
-    const { p, cells } = this;
-    const N = p.w * p.h;
+  attempt(v, seed) {
+    const budget = v.b * (seed ? 2 : 1);
+    let bpIters = 0;
+    const { p, ls } = this;
+    const cells = ls.cell, N = p.w * p.h;
+    const mark = ls.tl; // == root
     const bp = new BP(p, cells);
-    bp.run(v.iters, v.damp);
-    const sat = buildSat(p, cells);
-    for (let c = 0; c < N; c++) {
-      sat.phase[c] = bp.belief[c] > 0.5 ? 1 : 0;
-      sat.act[c] = Math.abs(bp.belief[c] - 0.5) * v.scale;
+    let ok = true;
+    if (seed) bp.perturb(seed, 0.2);
+    if (v.t === 'p') { bp.run(v.iters, v.damp); bpIters += v.iters; }
+    else {
+      bp.run(v.it0, v.damp); bpIters += v.it0;
+      const un = [];
+      for (;;) {
+        un.length = 0;
+        for (let c = 0; c < N; c++) if (!cells[c]) un.push(c);
+        if (un.length <= v.stop * N) break;
+        un.sort((a, b) => Math.abs(bp.belief[b] - 0.5) - Math.abs(bp.belief[a] - 0.5) || a - b);
+        const nb = Math.max(1, Math.floor(v.frac * un.length));
+        const m = ls.tl;
+        let fail = false;
+        for (let i = 0; i < nb; i++) {
+          const c = un[i];
+          if (cells[c]) continue;
+          ls.set(c, bp.belief[c] > 0.5 ? 1 : 2);
+          if (!ls.propagate()) { fail = true; break; }
+        }
+        if (fail) { // fall back to one-at-a-time with failed-literal learning
+          ls.undo(m);
+          for (let i = 0; i < nb && ok; i++) {
+            const c = un[i];
+            if (cells[c]) continue;
+            const m2 = ls.tl, val = bp.belief[c] > 0.5 ? 1 : 2;
+            ls.set(c, val);
+            if (ls.propagate()) continue;
+            ls.undo(m2); ls.set(c, 3 - val);
+            if (!ls.propagate()) ok = false;
+          }
+          if (!ok) break;
+        }
+        bp.run(v.it1, v.damp); bpIters += v.it1;
+      }
     }
-    sat.rebuildHeap();
-    sat.limit = budget;
-    const r = sat.solve();
-    this.props += sat.props;
-    this.attempts++;
-    if (r === true) {
-      const g = new Uint8Array(N);
-      for (let c = 0; c < N; c++) g[c] = sat.vl[2 * c] === 1 ? 1 : 2;
-      this.done = true; this.grid = g;
+    let used = 0;
+    if (!ok && process.env.NGDBG) console.error('  decimation contradiction');
+    if (ok) {
+      const sat = buildSat(p, cells);
+      const scale = v.scale || 1;
+      for (let c = 0; c < N; c++) {
+        sat.phase[c] = bp.belief[c] > 0.5 ? 1 : 0;
+        sat.act[c] = Math.abs(bp.belief[c] - 0.5) * scale;
+      }
+      sat.rebuildHeap();
+      sat.limit = budget;
+      const r = sat.solve();
+      used = sat.props;
+      if (process.env.NGDBG) console.error('  sat result', r, 'props', sat.props, 'conf', sat.conflicts, 'unknown', N - ls.tl);
+      if (r === true) {
+        const g = new Uint8Array(N);
+        for (let c = 0; c < N; c++) g[c] = sat.vl[2 * c] === 1 ? 1 : 2;
+        this.done = true; this.grid = g;
+      }
     }
-    return sat.props;
+    ls.undo(mark); ls.clearQueue();
+    this.props += used; this.attempts++;
+    return used + 12000 * bpIters; // BP iterations cost roughly 12k propagations each
   }
 }
 
 export function solveAll(texts) {
   const jobs = texts.map((t) => new Job(t));
-  const TOTAL = +(process.env.NGTOTAL || 110e6);
+  const TOTAL = 85e6; // deterministic work budget (propagation-equivalents)
   let used = 0;
-  for (let round = 0; round < 12 && used < TOTAL; round++) {
-    const budget = 4e6 * Math.pow(2, round >> 1);
-    for (const j of jobs) {
-      if (j.done || used >= TOTAL) continue;
-      used += j.attempt(round, budget);
+  for (let pass = 0; pass < 6; pass++) {
+    for (const v of VARIANTS) {
+      for (const j of jobs) {
+        if (j.done || used >= TOTAL) continue;
+        used += j.attempt(v, pass);
+      }
     }
-    if (process.env.NGDBG) console.error('round', round, 'used', used, 'unsolved', jobs.filter((j) => !j.done).length);
   }
   return jobs.map(render);
 }

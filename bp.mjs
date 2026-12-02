@@ -37,7 +37,13 @@ export class BP {
     this.br = new Array(K);
     const N = w * h;
     this.msgR = new Float64Array(N).fill(0.5); this.msgC = new Float64Array(N).fill(0.5);
-    this.belief = new Float64Array(N);
+    this.seed = 0;
+    this.belief = new Float64Array(N); this.logR = new Float64Array(N);
+  }
+  perturb(seed, amp) {
+    let x = (seed * 2654435761 + 12345) >>> 0;
+    const rnd = () => { x = (Math.imul(x, 1664525) + 1013904223) >>> 0; return x / 4294967296; };
+    for (let c = 0; c < this.msgR.length; c++) { this.msgR[c] = 0.5 + amp * (rnd() - 0.5); this.msgC[c] = 0.5 + amp * (rnd() - 0.5); }
   }
   // compute P(filled) for a line given priors pin[j] (prob filled from other factor) and fixed[j]; out: this.q
   line(pin, fixed, n, b) {
@@ -82,7 +88,10 @@ export class BP {
         const st = phase === 0 ? 1 : w, base = phase === 0 ? l * w : l;
         for (let j = 0; j < n; j++) {
           const c = base + j * st; fx[j] = cells[c];
-          let x = src[c]; pin[j] = x < EPS ? EPS : x > 1 - EPS ? 1 - EPS : x;
+          let x = src[c];
+          const lr = this.logR[c];
+          if (lr !== 0) { const o = (x / (1 - x)) * Math.exp(lr); x = o / (1 + o); }
+          pin[j] = x < EPS ? EPS : x > 1 - EPS ? 1 - EPS : x;
         }
         if (!this.line(pin, fx, n, phase === 0 ? p.rows[l] : p.cols[l])) { bad++; continue; }
         for (let j = 0; j < n; j++) {
@@ -98,9 +107,24 @@ export class BP {
     }
     return bad;
   }
-  run(iters, damp = 0.3) {
+  run(iters, damp = 0.3, gamma = 0, rmax = 1) {
     let bad = 0;
-    for (let i = 0; i < iters; i++) bad = this.sweep(damp);
+    for (let i = 0; i < iters; i++) {
+      bad = this.sweep(damp);
+      if (gamma > 0) {
+        this.finish();
+        const rho = rmax * (1 - Math.pow(i + 1, -gamma));
+        for (let c = 0; c < this.N; c++) {
+          if (this.cells[c]) continue;
+          let b = this.belief[c]; b = b < 1e-6 ? 1e-6 : b > 1 - 1e-6 ? 1 - 1e-6 : b;
+          this.logR[c] = rho * Math.log(b / (1 - b));
+        }
+      }
+    }
+    this.finish();
+    return bad;
+  }
+  finish() {
     const N = this.N = this.w * this.h, cells = this.cells, bel = this.belief;
     for (let c = 0; c < N; c++) {
       if (cells[c] === 1) bel[c] = 1; else if (cells[c] === 2) bel[c] = 0;
@@ -109,6 +133,5 @@ export class BP {
         bel[c] = o / (1 + o);
       }
     }
-    return bad;
   }
 }

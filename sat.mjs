@@ -9,8 +9,8 @@ export class Sat {
     this.reason = new Int32Array(nvars).fill(-1);
     this.trail = new Int32Array(nvars + 1); this.tn = 0; this.qh = 0;
     this.lim = []; // trail limits
-    this.watches = new Array(2 * nvars);
-    for (let i = 0; i < 2 * nvars; i++) this.watches[i] = [];
+    this.watches = new Array(2 * nvars); this.bin = new Array(2 * nvars); this.bc0 = 0; this.bc1 = 0;
+    for (let i = 0; i < 2 * nvars; i++) { this.watches[i] = []; this.bin[i] = []; }
     this.ca = new Int32Array(1 << 20); this.caN = 0;
     this.act = new Float64Array(nvars); this.inc = 1; this.claInc = 1;
     this.phase = new Uint8Array(nvars); // saved phase: 1 => assign true
@@ -78,7 +78,8 @@ export class Sat {
       out.push(l);
     }
     if (out.length === 0) { this.ok = false; return; }
-    if (out.length === 1) { this.enqueue(out[0], -1); if (this.propagate() >= 0) this.ok = false; return; }
+    if (out.length === 1) { this.enqueue(out[0], -1); if (this.propagate() !== -1) this.ok = false; return; }
+    if (out.length === 2) { this.bin[out[0]].push(out[1]); this.bin[out[1]].push(out[0]); return; }
     const cr = this.alloc(out, false);
     this.watches[out[0]].push(cr, out[1]);
     this.watches[out[1]].push(cr, out[0]);
@@ -94,6 +95,13 @@ export class Sat {
     while (this.qh < this.tn) {
       const p = trail[this.qh++], fl = p ^ 1;
       this.props++;
+      const bl2 = this.bin[fl];
+      for (let t = 0; t < bl2.length; t++) {
+        const o = bl2[t], vo = vl[o];
+        if (vo === 1) continue;
+        if (vo === 2) { this.bc0 = fl; this.bc1 = o; this.qh = this.tn; return -1000000000; }
+        this.enqueue(o, -2 - fl);
+      }
       const ws = W[fl];
       let i = 0, j = 0; const n = ws.length;
       while (i < n) {
@@ -130,7 +138,7 @@ export class Sat {
     const t = this.lim[lv], vl = this.vl;
     for (let i = this.tn - 1; i >= t; i--) {
       const l = this.trail[i], v = l >> 1;
-      vl[l] = 0; vl[l ^ 1] = 0; this.phase[v] = (l & 1) ? 0 : 1;
+      vl[l] = 0; vl[l ^ 1] = 0; if (!this.fixedPhase) this.phase[v] = (l & 1) ? 0 : 1;
       this.reason[v] = -1;
       if (this.hpos[v] < 0) this.heapInsert(v);
     }
@@ -142,10 +150,26 @@ export class Sat {
     let pathC = 0, p = -1, idx = this.tn - 1;
     const cur = this.lim.length;
     do {
-      const sz = ca[confl];
-      if (ca[confl + 1] & 1) this.claBump(confl);
-      for (let k = confl + 3 + (p === -1 ? 0 : 1); k < confl + 3 + sz; k++) {
-        const q = ca[k], v = q >> 1;
+      if (confl >= 0) {
+        const sz = ca[confl];
+        if (ca[confl + 1] & 1) this.claBump(confl);
+        for (let k = confl + 3 + (p === -1 ? 0 : 1); k < confl + 3 + sz; k++) {
+          const q = ca[k], v = q >> 1;
+          if (!seen[v] && level[v] > 0) {
+            this.bump(v); seen[v] = 1;
+            if (level[v] >= cur) pathC++; else out.push(q);
+          }
+        }
+      } else if (confl === -1000000000) {
+        for (let t = 0; t < 2; t++) {
+          const q = t === 0 ? this.bc0 : this.bc1, v = q >> 1;
+          if (!seen[v] && level[v] > 0) {
+            this.bump(v); seen[v] = 1;
+            if (level[v] >= cur) pathC++; else out.push(q);
+          }
+        }
+      } else { // binary reason: the other (false) literal
+        const q = -2 - confl, v = q >> 1;
         if (!seen[v] && level[v] > 0) {
           this.bump(v); seen[v] = 1;
           if (level[v] >= cur) pathC++; else out.push(q);
@@ -153,10 +177,6 @@ export class Sat {
       }
       while (!seen[trail[idx--] >> 1]);
       p = trail[idx + 1]; confl = this.reason[p >> 1]; seen[p >> 1] = 0; pathC--;
-      if (pathC > 0 && confl >= 0 && ca[confl + 3] !== p) { // ensure implied literal first
-        const sz2 = ca[confl];
-        for (let k = confl + 4; k < confl + 3 + sz2; k++) if (ca[k] === p) { ca[k] = ca[confl + 3]; ca[confl + 3] = p; break; }
-      }
     } while (pathC > 0);
     out[0] = p ^ 1;
     // local minimisation
@@ -169,6 +189,9 @@ export class Sat {
         keep = false;
         const sz = ca[r];
         for (let k = r + 4; k < r + 3 + sz; k++) { const v = ca[k] >> 1; if (!seen[v] && level[v] > 0) { keep = true; break; } }
+      } else if (r <= -2) {
+        const v = (-2 - r) >> 1;
+        keep = !seen[v] && level[v] > 0;
       }
       if (keep) out[j++] = q;
     }
@@ -218,20 +241,21 @@ export class Sat {
   // returns true (sat), false (unsat), null (budget)
   solve() {
     if (!this.ok) return false;
-    if (this.propagate() >= 0) return false;
+    if (this.propagate() !== -1) return false;
     let restarts = 0, nextReduce = 4000;
     for (;;) {
-      const budget = Sat.luby(2, restarts++) * 100;
+      const budget = Sat.luby(2, restarts++) * (this.restartUnit || 100);
       let cc = 0;
       for (;;) {
         const confl = this.propagate();
-        if (confl >= 0) {
+        if (confl !== -1) {
           this.conflicts++; cc++;
           if (this.lim.length === 0) return false;
           const { bt, lbd } = this.analyze(confl);
           this.cancelUntil(bt);
           const out = this.tmp;
           if (out.length === 1) this.enqueue(out[0], -1);
+          else if (out.length === 2) { this.bin[out[0]].push(out[1]); this.bin[out[1]].push(out[0]); this.enqueue(out[0], -2 - out[1]); }
           else {
             const cr = this.alloc(out, true);
             this.ca[cr + 1] = 1 | (lbd << 2); this.ca[cr + 2] = this.conflicts;
@@ -240,7 +264,7 @@ export class Sat {
             this.learnts.push(cr);
             this.enqueue(out[0], cr);
           }
-          this.inc /= 0.95;
+          this.inc /= (this.decay || 0.95);
           if (this.props > this.limit) return null;
         } else {
           if (cc >= budget) { this.cancelUntil(0); break; }
