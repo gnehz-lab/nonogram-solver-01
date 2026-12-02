@@ -24,7 +24,9 @@ CDCL does not finish them. What works is *belief propagation as a guide*:
 Determinism: no clock/env/randomness. Budgets are work counters (propagations, BP iterations); the only PRNG is an LCG
 with constant seeds. The solve runs in a worker thread (`worker.mjs`) with a small young generation to keep RSS ~180 MB.
 
-## Results (this box, 1 process)
-Time for the whole 10-puzzle set / solved: practice 3.0 s 10/10; s1-s6, s8 2.6-4.2 s 10/10 each; s7 17.5 s 9/10.
-20 further generated sets: 199/200 solved (worst set ~15 s). Easy sets finish in ~3 s; sets with a stubborn puzzle use
-the full work budget (~15-17 s). Two runs produce byte-identical output (diff -r checked).
+## Results (measured 2026-12-02, one process pinned to one CPU, wall time of the whole 10-puzzle set)
+* Practice set: 10/10 (score 1,000,000), ~3.5 s.
+* 40 locally generated sets (s1-s40, 400 puzzles, drawn with the kit's generator): 382/400 solved.
+  Hold-out sets s25-s40 (never used for tuning): 153/160.
+* Easy sets finish in ~3-5 s; a set with a stubborn puzzle spends the full work budget (~17-21 s here).
+* Peak RSS under 200 MB. Two runs produce byte-identical output (`diff -r`).
