@@ -10,7 +10,7 @@ export class Sat {
     this.trail = new Int32Array(nvars + 1); this.tn = 0; this.qh = 0;
     this.lim = []; // trail limits
     this.watches = new Array(2 * nvars); this.bin = new Array(2 * nvars); this.bc0 = 0; this.bc1 = 0;
-    for (let i = 0; i < 2 * nvars; i++) { this.watches[i] = []; this.bin[i] = []; }
+    this.watches.fill(null); this.bin.fill(null);
     this.ca = new Int32Array(1 << 20); this.caN = 0;
     this.act = new Float64Array(nvars); this.inc = 1; this.claInc = 1;
     this.phase = new Uint8Array(nvars); // saved phase: 1 => assign true
@@ -18,7 +18,7 @@ export class Sat {
     this.heap = new Int32Array(nvars); this.hpos = new Int32Array(nvars).fill(-1); this.hn = 0;
     this.learnts = []; this.ok = true;
     this.props = 0; this.conflicts = 0; this.limit = Infinity;
-    this.tmp = [];
+    this.tmp = []; this.sc = [];
     this.stack = [];
     for (let v = 0; v < nvars; v++) this.heapInsert(v);
     this.fa = null;
@@ -68,22 +68,30 @@ export class Sat {
     this.caN = need;
     return cr;
   }
-  addClause(lits) { // at level 0, before search
+  addClause(lits) { // at level 0, before search; lits is only read
     if (!this.ok) return;
-    const vl = this.vl;
-    const out = [];
-    for (const l of lits) {
-      if (vl[l] === 1 || out.includes(l ^ 1)) return;
-      if (vl[l] === 2 || out.includes(l)) continue;
-      out.push(l);
+    const vl = this.vl, sc = this.sc;
+    let m = 0;
+    for (let i = 0; i < lits.length; i++) {
+      const l = lits[i];
+      if (vl[l] === 1) return;
+      let dup = false, taut = false;
+      for (let j = 0; j < m; j++) { if (sc[j] === l) dup = true; else if (sc[j] === (l ^ 1)) taut = true; }
+      if (taut) return;
+      if (vl[l] === 2 || dup) continue;
+      sc[m++] = l;
     }
-    if (out.length === 0) { this.ok = false; return; }
-    if (out.length === 1) { this.enqueue(out[0], -1); if (this.propagate() !== -1) this.ok = false; return; }
-    if (out.length === 2) { this.bin[out[0]].push(out[1]); this.bin[out[1]].push(out[0]); return; }
+    if (m === 0) { this.ok = false; return; }
+    if (m === 1) { this.enqueue(sc[0], -1); if (this.propagate() !== -1) this.ok = false; return; }
+    if (m === 2) { this.addBin(sc[0], sc[1]); return; }
+    const out = sc.slice(0, m);
     const cr = this.alloc(out, false);
-    this.watches[out[0]].push(cr, out[1]);
-    this.watches[out[1]].push(cr, out[0]);
+    this.addWatch(out[0], cr, out[1]); this.addWatch(out[1], cr, out[0]);
   }
+  addBin(a, b) {
+    (this.bin[a] || (this.bin[a] = [])).push(b); (this.bin[b] || (this.bin[b] = [])).push(a);
+  }
+  addWatch(l, cr, blocker) { (this.watches[l] || (this.watches[l] = [])).push(cr, blocker); }
   enqueue(l, r) {
     this.vl[l] = 1; this.vl[l ^ 1] = 2;
     const v = l >> 1;
@@ -96,13 +104,14 @@ export class Sat {
       const p = trail[this.qh++], fl = p ^ 1;
       this.props++;
       const bl2 = this.bin[fl];
-      for (let t = 0; t < bl2.length; t++) {
+      if (bl2 !== null) for (let t = 0; t < bl2.length; t++) {
         const o = bl2[t], vo = vl[o];
         if (vo === 1) continue;
         if (vo === 2) { this.bc0 = fl; this.bc1 = o; this.qh = this.tn; return -1000000000; }
         this.enqueue(o, -2 - fl);
       }
       const ws = W[fl];
+      if (ws === null) continue;
       let i = 0, j = 0; const n = ws.length;
       while (i < n) {
         const cr = ws[i], bl = ws[i + 1]; i += 2;
@@ -116,7 +125,7 @@ export class Sat {
           const lk = ca[k];
           if (vl[lk] !== 2) {
             ca[cr + 4] = lk; ca[k] = fl;
-            W[lk].push(cr, first);
+            (W[lk] || (W[lk] = [])).push(cr, first);
             found = true; break;
           }
         }
@@ -224,7 +233,7 @@ export class Sat {
     this.learnts = keep;
     // purge deleted from watches
     for (let l = 0; l < 2 * this.n; l++) {
-      const ws = this.watches[l]; let j = 0;
+      const ws = this.watches[l]; if (ws === null) continue; let j = 0;
       for (let i = 0; i < ws.length; i += 2) if (!(ca[ws[i] + 1] & 2)) { ws[j++] = ws[i]; ws[j++] = ws[i + 1]; }
       ws.length = j;
     }
@@ -255,12 +264,11 @@ export class Sat {
           this.cancelUntil(bt);
           const out = this.tmp;
           if (out.length === 1) this.enqueue(out[0], -1);
-          else if (out.length === 2) { this.bin[out[0]].push(out[1]); this.bin[out[1]].push(out[0]); this.enqueue(out[0], -2 - out[1]); }
+          else if (out.length === 2) { this.addBin(out[0], out[1]); this.enqueue(out[0], -2 - out[1]); }
           else {
             const cr = this.alloc(out, true);
             this.ca[cr + 1] = 1 | (lbd << 2); this.ca[cr + 2] = this.conflicts;
-            this.watches[out[0]].push(cr, out[1]);
-            this.watches[out[1]].push(cr, out[0]);
+            this.addWatch(out[0], cr, out[1]); this.addWatch(out[1], cr, out[0]);
             this.learnts.push(cr);
             this.enqueue(out[0], cr);
           }

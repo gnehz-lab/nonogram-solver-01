@@ -245,7 +245,6 @@ export class Job {
       }
     }
     let used = 0;
-    if (!ok && process.env.NGDBG) console.error('  decimation contradiction');
     if (ok) {
       const sat = buildSat(p, cells);
       const scale = v.scale || 1;
@@ -257,7 +256,6 @@ export class Job {
       sat.limit = budget;
       const r = sat.solve();
       used = sat.props;
-      if (process.env.NGDBG) console.error('  sat result', r, 'props', sat.props, 'conf', sat.conflicts, 'unknown', N - ls.tl);
       if (r === true) {
         const g = new Uint8Array(N);
         for (let c = 0; c < N; c++) g[c] = sat.vl[2 * c] === 1 ? 1 : 2;
@@ -266,6 +264,7 @@ export class Job {
     }
     ls.undo(mark); ls.clearQueue();
     this.props += used; this.attempts++;
+    if (globalThis.__gc) globalThis.__gc();
     return used + 12000 * bpIters; // BP iterations cost roughly 12k propagations each
   }
 }
