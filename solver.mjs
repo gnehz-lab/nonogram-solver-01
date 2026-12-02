@@ -46,6 +46,7 @@ export class Solver {
     this.D = new Int32Array(M); this.can0 = new Uint8Array(M); this.can1 = new Uint8Array(M);
     this.work = 0;
     this.M = M;
+    this.blo = new Int32Array(bl.length); this.bhi = new Int32Array(bl.length); this.rec = false;
     // line state hash-free; contradiction flag
   }
 
@@ -145,6 +146,7 @@ export class Solver {
         if (last) { if (!g[ko + e]) continue; }
         else if (!(e < n && Lc[e] !== 1 && g[no + e + 1])) continue;
         D[s]++; D[e]--;
+        if (this.rec) { const q = b0 + i; if (this.blo[q] < 0) this.blo[q] = s; this.bhi[q] = s; }
       }
     }
     let run = 0;
@@ -164,6 +166,13 @@ export class Solver {
     return true;
   }
 
+  // feasible start range of every block (blo/bhi) under the current state; call at a propagation fixpoint
+  ranges() {
+    this.blo.fill(-1); this.rec = true;
+    for (let li = 0; li < this.L; li++) this.solveLine(li);
+    this.rec = false;
+  }
+
   // probe cell c with value v; returns trail length gained (>=0) or -1 on contradiction. Leaves assignments in place.
   probe(c, v) {
     const m = this.tl;
@@ -174,18 +183,14 @@ export class Solver {
 
 }
 
-// attempt configurations, tried in turn (type 'd': decimate with BP + exact line solving, then CDCL on the rest;
-// type 'p': plain BP-guided CDCL). `b` is the CDCL propagation budget of the attempt.
+// Attempt configurations. 'it0'/'it1': BP iterations initially / after each decimation round, 'frac': fraction of the
+// unknown cells fixed per round, 'stop': stop decimating at this unknown fraction, 'base': unknown fraction at which the
+// CNF is built (later decimations become retractable assumptions), 'fp': keep the BP phase (no phase saving).
 export const VARIANTS = [
-  { t: 'd', it0: 100, it1: 10, frac: 0.05, stop: 0.3, damp: 0.3, b: 3e6 },
-  { t: 'd', it0: 100, it1: 10, frac: 0.1, stop: 0, damp: 0.3, b: 1e6 },
-  { t: 'd', it0: 100, it1: 30, frac: 0.02, stop: 0, damp: 0.5, b: 1e6 },
-  { t: 'd', it0: 100, it1: 30, frac: 0.02, stop: 0.3, damp: 0.5, b: 2e6 },
-  { t: 'd', it0: 100, it1: 10, frac: 0.1, stop: 0.3, damp: 0.3, b: 2e6 },
-  { t: 'd', it0: 100, it1: 30, frac: 0.1, stop: 0.3, damp: 0.3, b: 2e6 },
-  { t: 'd', it0: 100, it1: 10, frac: 0.02, stop: 0, damp: 0.3, b: 1e6 },
-  { t: 'p', iters: 300, damp: 0.3, scale: 1, b: 4e6 },
-  { t: 'd', it0: 100, it1: 10, frac: 0.05, stop: 0.3, damp: 0.3, b: 12e6 },
+  { it0: 100, it1: 10, frac: 0.05, stop: 0.15, damp: 0.3, base: 0.7, fp: 0 },
+  { it0: 200, it1: 20, frac: 0.05, stop: 0.15, damp: 0.3, base: 0.7, fp: 0 },
+  { it0: 100, it1: 10, frac: 0.05, stop: 0.3, damp: 0.3, base: 0.9, fp: 0 },
+  { it0: 100, it1: 10, frac: 0.02, stop: 0.15, damp: 0.5, base: 0.7, fp: 1 },
 ];
 
 export class Job {
@@ -196,89 +201,118 @@ export class Job {
     const ls = this.ls;
     for (let i = 0; i < ls.L; i++) ls.push(i);
     const ok = ls.propagate();
-    this.root = ls.tl;
     this.unknown = ls.N - ls.tl;
     if (ok && this.unknown === 0) { this.done = true; this.grid = ls.cell; }
-    this.attempts = 0; this.props = 0;
+    this.attempts = 0;
   }
-  attempt(v, seed) {
-    const budget = v.b * (seed ? 2 : 1);
-    let bpIters = 0;
+  // BP-guided decimation: repeatedly fix the most confident cells (exact line propagation after each), re-run BP.
+  // At v.base unknown fraction a CNF is built; everything decided later is an assumption of the CDCL (see repair).
+  // Returns the BP object, or null if nothing usable came out.
+  decimate(v, seed) {
     const { p, ls } = this;
     const cells = ls.cell, N = p.w * p.h;
-    const mark = ls.tl; // == root
     const bp = new BP(p, cells);
-    let ok = true;
+    this.bpIters = 0;
     if (seed) bp.perturb(seed, 0.2);
-    if (v.t === 'p') { bp.run(v.iters, v.damp); bpIters += v.iters; }
-    else {
-      bp.run(v.it0, v.damp); bpIters += v.it0;
-      const un = [];
-      for (;;) {
-        un.length = 0;
-        for (let c = 0; c < N; c++) if (!cells[c]) un.push(c);
-        if (un.length <= v.stop * N) break;
-        un.sort((a, b) => Math.abs(bp.belief[b] - 0.5) - Math.abs(bp.belief[a] - 0.5) || a - b);
-        const nb = Math.max(1, Math.floor(v.frac * un.length));
-        const m = ls.tl;
-        let fail = false;
-        for (let i = 0; i < nb; i++) {
+    bp.run(v.it0, v.damp, v.g || 0, v.rm || 1); this.bpIters += v.it0;
+    const un = [];
+    this.dec = []; this.decVal = []; this.sat0 = null;
+    for (;;) {
+      un.length = 0;
+      for (let c = 0; c < N; c++) if (!cells[c]) un.push(c);
+      if (!this.sat0 && un.length <= v.base * N) this.sat0 = this.buildFor(bp);
+      if (un.length <= v.stop * N) break;
+      un.sort((a, b) => Math.abs(bp.belief[b] - 0.5) - Math.abs(bp.belief[a] - 0.5) || a - b);
+      const nb = Math.max(1, Math.floor(v.frac * un.length));
+      const m = ls.tl, n0 = this.dec.length;
+      let fail = false;
+      for (let i = 0; i < nb; i++) {
+        const c = un[i];
+        if (cells[c]) continue;
+        const val = bp.belief[c] > 0.5 ? 1 : 2;
+        ls.set(c, val);
+        const okp = ls.propagate();
+        this.dec.push(c); this.decVal.push(val);
+        if (!okp) { fail = true; break; }
+      }
+      if (fail) { // retry one at a time; a failed literal is flipped
+        ls.undo(m); ls.clearQueue(); this.dec.length = n0; this.decVal.length = n0;
+        let ok = true;
+        for (let i = 0; i < nb && ok; i++) {
           const c = un[i];
           if (cells[c]) continue;
-          ls.set(c, bp.belief[c] > 0.5 ? 1 : 2);
-          if (!ls.propagate()) { fail = true; break; }
+          const m2 = ls.tl; let val = bp.belief[c] > 0.5 ? 1 : 2;
+          ls.set(c, val);
+          if (!ls.propagate()) { ls.undo(m2); ls.clearQueue(); val = 3 - val; ls.set(c, val); if (!ls.propagate()) ok = false; }
+          this.dec.push(c); this.decVal.push(val);
         }
-        if (fail) { // fall back to one-at-a-time with failed-literal learning
-          ls.undo(m);
-          for (let i = 0; i < nb && ok; i++) {
-            const c = un[i];
-            if (cells[c]) continue;
-            const m2 = ls.tl, val = bp.belief[c] > 0.5 ? 1 : 2;
-            ls.set(c, val);
-            if (ls.propagate()) continue;
-            ls.undo(m2); ls.set(c, 3 - val);
-            if (!ls.propagate()) ok = false;
-          }
-          if (!ok) break;
+        if (!ok) { // wrong earlier decision: drop this batch and let the CDCL repair the rest
+          if (!this.sat0) return null;
+          ls.undo(m); ls.clearQueue(); this.dec.length = n0; this.decVal.length = n0;
+          return bp;
         }
-        bp.run(v.it1, v.damp); bpIters += v.it1;
       }
+      bp.run(v.it1, v.damp); this.bpIters += v.it1;
     }
+    return bp;
+  }
+  buildFor(bp) { // CNF of the state at the base fraction; the BP phases/activities initialise the CDCL
+    const { p, ls } = this, N = p.w * p.h;
+    const sat = buildSat(p, ls.cell, ls);
+    for (let c = 0; c < N; c++) { sat.phase[c] = bp.belief[c] > 0.5 ? 1 : 0; sat.act[c] = Math.abs(bp.belief[c] - 0.5); }
+    sat.rebuildHeap();
+    return sat;
+  }
+  // Assumption-based CDCL on the CNF built at the base state: the later BP decisions are assumptions; whenever the
+  // CDCL proves them inconsistent, the latest decision in the unsat core is dropped (learnt clauses are kept).
+  // Returns [result(true/false/null), props].
+  repair(v, budget) {
+    const { p } = this, N = p.w * p.h;
+    const sat = this.sat0;
+    sat.limit = budget; sat.bcell = N;
+    sat.fixedPhase = !!v.fp;
+    const A = [];
+    for (let i = 0; i < this.dec.length; i++) A.push(2 * this.dec[i] + (this.decVal[i] === 1 ? 0 : 1));
+    sat.setAssumptions(A, 60);
+    const r = sat.solve();
+    const work = sat.props + sat.vis * 0.0238;
+    if (r === true) {
+      const g = new Uint8Array(N);
+      for (let c = 0; c < N; c++) g[c] = sat.vl[2 * c] === 1 ? 1 : 2;
+      this.done = true; this.grid = g;
+    }
+    this.dropped = sat.dropped; this.conf = sat.conflicts;
+    return [r, work];
+  }
+  // one attempt; returns the work spent in propagation-equivalents
+  attempt(v, seed, budget) {
+    const { ls } = this;
+    const mark = ls.tl, w0 = ls.work;
+    const bp = this.decimate(v, seed);
     let used = 0;
-    if (ok) {
-      const sat = buildSat(p, cells);
-      const scale = v.scale || 1;
-      for (let c = 0; c < N; c++) {
-        sat.phase[c] = bp.belief[c] > 0.5 ? 1 : 0;
-        sat.act[c] = Math.abs(bp.belief[c] - 0.5) * scale;
-      }
-      sat.rebuildHeap();
-      sat.limit = budget;
-      const r = sat.solve();
-      used = sat.props;
-      if (r === true) {
-        const g = new Uint8Array(N);
-        for (let c = 0; c < N; c++) g[c] = sat.vl[2 * c] === 1 ? 1 : 2;
-        this.done = true; this.grid = g;
-      }
-    }
+    if (bp) used = this.repair(v, budget)[1];
     ls.undo(mark); ls.clearQueue();
-    this.props += used; this.attempts++;
+    this.sat0 = null;
+    this.attempts++;
     if (globalThis.__gc) globalThis.__gc();
-    return used + 12000 * bpIters; // BP iterations cost roughly 12k propagations each
+    return used + 10000 * this.bpIters + 450000 + 76 * (ls.work - w0);
   }
 }
 
-export function solveAll(texts) {
+export function solveAll(texts, opt = {}) {
   const jobs = texts.map((t) => new Job(t));
-  const TOTAL = 85e6; // deterministic work budget (propagation-equivalents)
+  const TOTAL = opt.total ?? 105e6; // deterministic work budget (propagation-equivalents, ~0.25 us each)
+  const CAP = opt.cap ?? 40e6;
   let used = 0;
-  for (let pass = 0; pass < 6; pass++) {
-    for (const v of VARIANTS) {
-      for (const j of jobs) {
-        if (j.done || used >= TOTAL) continue;
-        used += j.attempt(v, pass);
+  for (let r = 0; r < 40; r++) {
+    for (const j of jobs) {
+      if (j.done || used >= TOTAL) continue;
+      let b = 6e6;
+      if (r > 0) {
+        const left = jobs.filter((x) => !x.done).length;
+        b = Math.max(8e6, Math.min(CAP, (TOTAL - used) / left / 2));
       }
+      used += j.attempt(VARIANTS[r % VARIANTS.length], r, Math.min(b, Math.max(1e6, TOTAL - used)));
     }
   }
   return jobs.map(render);

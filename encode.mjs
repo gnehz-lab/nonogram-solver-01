@@ -4,28 +4,30 @@ import { Sat } from './sat.mjs';
 
 const TRUE = -1, FALSE = -2;
 
-export function buildSat(p, cells) {
+export function buildSat(p, cells, ls) {
   const { w, h } = p;
+  ls.ranges();
   const lines = [];
-  for (let r = 0; r < h; r++) lines.push({ clue: p.rows[r], n: w, cell: (j) => r * w + j });
-  for (let c = 0; c < w; c++) lines.push({ clue: p.cols[c], n: h, cell: (j) => j * w + c });
+  for (let r = 0; r < h; r++) lines.push({ clue: p.rows[r], n: w, cell: (j) => r * w + j, li: r });
+  for (let c = 0; c < w; c++) lines.push({ clue: p.cols[c], n: h, cell: (j) => j * w + c, li: h + c });
   // first pass: count variables
   let nv = w * h;
   const plan = lines.map((ln) => {
     const k = ln.clue.length, n = ln.n, b = ln.clue;
     const lo = new Array(k), hi = new Array(k), xb = new Array(k), sb = new Array(k);
-    let pre = 0; const suf = new Array(k + 1).fill(0);
-    for (let i = k - 1; i >= 0; i--) suf[i] = suf[i + 1] + b[i];
+    if (ls.unk[ln.li] === 0) { ln.skip = true; return null; }
+    const b0 = ls.coff[ln.li];
     for (let i = 0; i < k; i++) {
-      lo[i] = pre; pre += b[i] + 1;
-      hi[i] = n - suf[i] - (k - 1 - i);
+      lo[i] = ls.blo[b0 + i]; hi[i] = ls.bhi[b0 + i];
       xb[i] = nv; nv += Math.max(0, hi[i] - lo[i]); // X(i,s) for s in lo+1..hi
       sb[i] = nv; nv += hi[i] - lo[i] + 1; // S(i,s): start == s
     }
     return { lo, hi, xb, sb };
   });
   const sat = new Sat(nv);
+  if (cells) for (let c = 0; c < w * h; c++) if (cells[c]) sat.addClause([2 * c + (cells[c] === 1 ? 0 : 1)]);
   lines.forEach((ln, li) => {
+    if (ln.skip) return;
     const { lo, hi, xb, sb } = plan[li];
     const k = ln.clue.length, n = ln.n, b = ln.clue;
     const X = (i, s) => (s <= lo[i] ? TRUE : s > hi[i] ? FALSE : 2 * (xb[i] + s - lo[i] - 1));
@@ -63,7 +65,5 @@ export function buildSat(p, cells) {
       sat.addClause(cl);
     }
   });
-  if (cells) for (let c = 0; c < w * h; c++) if (cells[c]) sat.addClause([2 * c + (cells[c] === 1 ? 0 : 1)]);
-  // cell phase default: empty
   return sat;
 }

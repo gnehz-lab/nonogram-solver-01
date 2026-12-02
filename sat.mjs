@@ -17,11 +17,11 @@ export class Sat {
     this.seen = new Uint8Array(nvars);
     this.heap = new Int32Array(nvars); this.hpos = new Int32Array(nvars).fill(-1); this.hn = 0;
     this.learnts = []; this.ok = true;
-    this.props = 0; this.conflicts = 0; this.limit = Infinity;
+    this.props = 0; this.vis = 0; this.conflicts = 0; this.limit = Infinity; this.maxConf = Infinity;
     this.tmp = []; this.sc = [];
     this.stack = [];
     for (let v = 0; v < nvars; v++) this.heapInsert(v);
-    this.fa = null;
+    this.fa = null; this.bcell = nvars; this.orig = [];
   }
   // ---- heap (max by act, ties: smaller var first)
   less(a, b) { const x = this.act[a], y = this.act[b]; return x > y || (x === y && a < b); }
@@ -48,6 +48,7 @@ export class Sat {
     return v;
   }
   bump(v) {
+    if (v >= this.bcell) return;
     if ((this.act[v] += this.inc) > 1e100) {
       for (let i = 0; i < this.n; i++) this.act[i] *= 1e-100;
       this.inc *= 1e-100;
@@ -85,7 +86,7 @@ export class Sat {
     if (m === 1) { this.enqueue(sc[0], -1); if (this.propagate() !== -1) this.ok = false; return; }
     if (m === 2) { this.addBin(sc[0], sc[1]); return; }
     const out = sc.slice(0, m);
-    const cr = this.alloc(out, false);
+    const cr = this.alloc(out, false); this.orig.push(cr);
     this.addWatch(out[0], cr, out[1]); this.addWatch(out[1], cr, out[0]);
   }
   addBin(a, b) {
@@ -112,7 +113,7 @@ export class Sat {
       }
       const ws = W[fl];
       if (ws === null) continue;
-      let i = 0, j = 0; const n = ws.length;
+      let i = 0, j = 0; const n = ws.length; this.vis += n >> 1;
       while (i < n) {
         const cr = ws[i], bl = ws[i + 1]; i += 2;
         if (vl[bl] === 1) { ws[j++] = cr; ws[j++] = bl; continue; }
@@ -121,7 +122,8 @@ export class Sat {
         if (first !== bl && vl[first] === 1) { ws[j++] = cr; ws[j++] = first; continue; }
         const sz = ca[cr], end = cr + 3 + sz;
         let found = false;
-        for (let k = cr + 5; k < end; k++) {
+        let k = cr + 5;
+        for (; k < end; k++) {
           const lk = ca[k];
           if (vl[lk] !== 2) {
             ca[cr + 4] = lk; ca[k] = fl;
@@ -129,6 +131,7 @@ export class Sat {
             found = true; break;
           }
         }
+        this.vis += k - cr - 5;
         if (found) continue;
         ws[j++] = cr; ws[j++] = first;
         if (vl[first] === 2) {
@@ -160,7 +163,7 @@ export class Sat {
     const cur = this.lim.length;
     do {
       if (confl >= 0) {
-        const sz = ca[confl];
+        const sz = ca[confl]; this.vis += sz;
         if (ca[confl + 1] & 1) this.claBump(confl);
         for (let k = confl + 3 + (p === -1 ? 0 : 1); k < confl + 3 + sz; k++) {
           const q = ca[k], v = q >> 1;
@@ -188,21 +191,13 @@ export class Sat {
       p = trail[idx + 1]; confl = this.reason[p >> 1]; seen[p >> 1] = 0; pathC--;
     } while (pathC > 0);
     out[0] = p ^ 1;
-    // local minimisation
+    // recursive minimisation
     const toClear = out.slice();
     let j = 1;
+    let abs = 0; for (let i = 1; i < out.length; i++) abs |= 1 << (level[out[i] >> 1] & 31);
     for (let i = 1; i < out.length; i++) {
-      const q = out[i], r = this.reason[q >> 1];
-      let keep = true;
-      if (r >= 0) {
-        keep = false;
-        const sz = ca[r];
-        for (let k = r + 4; k < r + 3 + sz; k++) { const v = ca[k] >> 1; if (!seen[v] && level[v] > 0) { keep = true; break; } }
-      } else if (r <= -2) {
-        const v = (-2 - r) >> 1;
-        keep = !seen[v] && level[v] > 0;
-      }
-      if (keep) out[j++] = q;
+      const q = out[i];
+      if (this.reason[q >> 1] === -1 || !this.litRedundant(q, abs, toClear)) out[j++] = q;
     }
     out.length = j;
     for (const q of toClear) seen[q >> 1] = 0;
@@ -238,8 +233,81 @@ export class Sat {
       ws.length = j;
     }
   }
+  // garbage-collect the clause arena (call at decision level 0 right after reduceDB)
+  compact() {
+    const old = this.ca, live = this.orig.length + this.learnts.length;
+    let size = 0;
+    for (const cr of this.orig) size += old[cr] + 3;
+    for (const cr of this.learnts) size += old[cr] + 3;
+    const ca = new Int32Array(Math.max(1 << 20, size * 2));
+    let n = 0;
+    const move = (cr) => { const m = old[cr] + 3; ca.set(old.subarray(cr, cr + m), n); const r = n; n += m; return r; };
+    this.orig = this.orig.map(move);
+    this.learnts = this.learnts.map(move);
+    this.ca = ca; this.caN = n; this.fa = null;
+    for (let l = 0; l < 2 * this.n; l++) { const ws = this.watches[l]; if (ws !== null) ws.length = 0; }
+    const rw = (cr) => { this.addWatch(ca[cr + 3], cr, ca[cr + 4]); this.addWatch(ca[cr + 4], cr, ca[cr + 3]); };
+    for (const cr of this.orig) rw(cr);
+    for (const cr of this.learnts) rw(cr);
+    for (let i = 0; i < this.tn; i++) this.reason[this.trail[i] >> 1] = -1;
+  }
   locked(cr) { const l = this.ca[cr + 3]; return this.vl[l] === 1 && this.reason[l >> 1] === cr; }
 
+  // a (assumption literal) is false: collect the assumption literals responsible into this.core
+  analyzeFinal(a) {
+    const core = this.core = [a];
+    if (this.lim.length === 0) return;
+    const seen = this.seen, level = this.level, ca = this.ca, trail = this.trail;
+    seen[a >> 1] = 1;
+    const touched = [a >> 1];
+    for (let i = this.tn - 1; i >= this.lim[0]; i--) {
+      const x = trail[i] >> 1;
+      if (!seen[x]) continue;
+      const r = this.reason[x];
+      if (r === -1) { if (level[x] > 0) core.push(trail[i]); }
+      else if (r <= -2) { const v = (-2 - r) >> 1; if (level[v] > 0 && !seen[v]) { seen[v] = 1; touched.push(v); } }
+      else { for (let k = r + 4; k < r + 3 + ca[r]; k++) { const v = ca[k] >> 1; if (level[v] > 0 && !seen[v]) { seen[v] = 1; touched.push(v); } } }
+    }
+    for (const v of touched) seen[v] = 0;
+    this.seen.fill(0);
+  }
+
+  coreFromConflict(confl) {
+    const core = this.core = [];
+    const seen = this.seen, level = this.level, ca = this.ca, trail = this.trail;
+    const touched = [];
+    const mark = (q) => { const v = q >> 1; if (level[v] > 0 && !seen[v]) { seen[v] = 1; touched.push(v); } };
+    if (confl === -1000000000) { mark(this.bc0); mark(this.bc1); }
+    else for (let k = confl + 3; k < confl + 3 + ca[confl]; k++) mark(ca[k]);
+    for (let i = this.tn - 1; i >= this.lim[0]; i--) {
+      const x = trail[i] >> 1;
+      if (!seen[x]) continue;
+      const r = this.reason[x];
+      if (r === -1) core.push(trail[i]);
+      else if (r <= -2) mark(-2 - r);
+      else for (let k = r + 4; k < r + 3 + ca[r]; k++) mark(ca[k]);
+    }
+    for (const v of touched) seen[v] = 0;
+  }
+  litRedundant(p, abs, toClear) {
+    const seen = this.seen, level = this.level, reason = this.reason, ca = this.ca, st = this.rstack || (this.rstack = []);
+    st.length = 0; st.push(p);
+    const top = toClear.length;
+    while (st.length > 0) {
+      const q = st.pop(), r = reason[q >> 1];
+      const lo = r >= 0 ? r + 4 : 0, hi = r >= 0 ? r + 3 + ca[r] : 1; this.vis += hi - lo;
+      for (let k = lo; k < hi; k++) {
+        const l = r >= 0 ? ca[k] : -2 - r, v = l >> 1;
+        if (seen[v] || level[v] === 0) continue;
+        if (reason[v] !== -1 && ((1 << (level[v] & 31)) & abs) !== 0) { seen[v] = 1; st.push(l); toClear.push(l); }
+        else {
+          for (let t = top; t < toClear.length; t++) seen[toClear[t] >> 1] = 0;
+          toClear.length = top; return false;
+        }
+      }
+    }
+    return true;
+  }
   static luby(y, x) {
     let size = 1, seq = 0;
     while (size < x + 1) { seq++; size = 2 * size + 1; }
@@ -248,9 +316,34 @@ export class Sat {
   }
 
   // returns true (sat), false (unsat), null (budget)
+  // assumps: array of literals decided first (levels 1..n); on false, this.core lists the assumption literals involved
+  // Assumptions: literals decided first, in groups of `gs` per decision level (level g+1 = group g). A conflict among
+  // assumption levels is not analysed: the latest assumption in its unsat core is dropped and the groups from there
+  // on are re-asserted (learnt clauses stay valid, they never depend on the assumptions being true).
+  setAssumptions(lits, groups) {
+    this.asm = lits;
+    this.aidx = new Int32Array(this.n).fill(-1);
+    for (let i = 0; i < lits.length; i++) this.aidx[lits[i] >> 1] = i;
+    this.arem = new Uint8Array(lits.length);
+    this.gs = Math.max(1, Math.ceil(lits.length / groups));
+    this.ng = Math.ceil(lits.length / this.gs);
+    this.dropped = 0;
+  }
+  dropCulprit() { // core in this.core (assumption literals); returns false if no assumption is responsible
+    let cu = -1;
+    for (const l of this.core) { const i = this.aidx[l >> 1]; if (i > cu) cu = i; }
+    if (cu < 0) return false;
+    this.arem[cu] = 1; this.dropped++;
+    this.cancelUntil(Math.floor(cu / this.gs));
+    return true;
+  }
+
+  // returns true (sat), false (unsat), null (budget)
   solve() {
+    this.core = [];
     if (!this.ok) return false;
     if (this.propagate() !== -1) return false;
+    const A = this.asm, ng = A ? this.ng : 0, gs = this.gs, arem = this.arem, vl = this.vl;
     let restarts = 0, nextReduce = 4000;
     for (;;) {
       const budget = Sat.luby(2, restarts++) * (this.restartUnit || 100);
@@ -260,6 +353,12 @@ export class Sat {
         if (confl !== -1) {
           this.conflicts++; cc++;
           if (this.lim.length === 0) return false;
+          if (this.lim.length <= ng) {
+            this.coreFromConflict(confl);
+            if (!this.dropCulprit()) return false;
+            if (this.props + this.vis * 0.0238 > this.limit) return null;
+            continue;
+          }
           const { bt, lbd } = this.analyze(confl);
           this.cancelUntil(bt);
           const out = this.tmp;
@@ -273,12 +372,25 @@ export class Sat {
             this.enqueue(out[0], cr);
           }
           this.inc /= (this.decay || 0.95);
-          if (this.props > this.limit) return null;
+          if (this.props + this.vis * 0.0238 > this.limit || this.conflicts >= this.maxConf) return null;
         } else {
-          if (cc >= budget) { this.cancelUntil(0); break; }
-          if (this.conflicts >= nextReduce) { this.reduceDB(); nextReduce = this.conflicts + 4000 + 300 * (this.conflicts / 4000 | 0); }
+          if (cc >= budget) { this.cancelUntil(Math.min(ng, this.lim.length)); break; }
+          if (this.conflicts >= nextReduce) { this.cancelUntil(0); this.reduceDB(); this.compact(); nextReduce = this.conflicts + 4000 + 300 * (this.conflicts / 4000 | 0); }
+          if (this.lim.length < ng) { // assert the next assumption group
+            const g = this.lim.length;
+            this.lim.push(this.tn);
+            const e = Math.min(A.length, (g + 1) * gs);
+            for (let i = g * gs; i < e; i++) {
+              if (arem[i]) continue;
+              const a = A[i];
+              if (vl[a] === 1) continue;
+              if (vl[a] === 2) { this.analyzeFinal(a); if (!this.dropCulprit()) return false; break; }
+              this.enqueue(a, -1);
+            }
+            continue;
+          }
           let v = -1;
-          while (this.hn > 0) { const x = this.heapPop(); if (this.vl[2 * x] === 0) { v = x; break; } }
+          while (this.hn > 0) { const x = this.heapPop(); if (vl[2 * x] === 0) { v = x; break; } }
           if (v < 0) return true;
           this.lim.push(this.tn);
           this.enqueue(2 * v + (this.phase[v] ? 0 : 1), -1);
