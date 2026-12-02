@@ -220,7 +220,7 @@ export class Job {
     for (;;) {
       un.length = 0;
       for (let c = 0; c < N; c++) if (!cells[c]) un.push(c);
-      if (!this.sat0 && un.length <= v.base * N) this.sat0 = this.buildFor(bp);
+      if (!this.sat0 && un.length <= v.base * N) { this.sat0 = this.buildFor(bp); this.dec.length = 0; this.decVal.length = 0; }
       if (un.length <= v.stop * N) break;
       un.sort((a, b) => Math.abs(bp.belief[b] - 0.5) - Math.abs(bp.belief[a] - 0.5) || a - b);
       const nb = Math.max(1, Math.floor(v.frac * un.length));
@@ -247,8 +247,8 @@ export class Job {
           this.dec.push(c); this.decVal.push(val);
         }
         if (!ok) { // wrong earlier decision: drop this batch and let the CDCL repair the rest
-          if (!this.sat0) return null;
           ls.undo(m); ls.clearQueue(); this.dec.length = n0; this.decVal.length = n0;
+          if (!this.sat0) { this.sat0 = this.buildFor(bp); this.dec.length = 0; this.decVal.length = 0; } // wrong decision before the base: build the CNF here
           return bp;
         }
       }
@@ -304,7 +304,7 @@ export function solveAll(texts, opt = {}) {
   const TOTAL = opt.total ?? 105e6; // deterministic work budget (propagation-equivalents, ~0.25 us each)
   const CAP = opt.cap ?? 40e6;
   let used = 0;
-  for (let r = 0; r < 40; r++) {
+  for (let r = 0; r < 400 && used < TOTAL; r++) {
     for (const j of jobs) {
       if (j.done || used >= TOTAL) continue;
       let b = 6e6;
