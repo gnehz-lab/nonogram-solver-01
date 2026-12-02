@@ -301,8 +301,8 @@ export class Job {
 
 export function solveAll(texts, opt = {}) {
   const jobs = texts.map((t) => new Job(t));
-  const TOTAL = opt.total ?? 105e6; // deterministic work budget (propagation-equivalents, ~0.25 us each)
-  const CAP = opt.cap ?? 40e6;
+  const TOTAL = opt.total ?? 120e6; // deterministic work budget (propagation-equivalents, ~0.25 us each)
+  const CAP = opt.cap ?? 45e6;
   let used = 0;
   for (let r = 0; r < 400 && used < TOTAL; r++) {
     for (const j of jobs) {
@@ -312,7 +312,7 @@ export function solveAll(texts, opt = {}) {
         const left = jobs.filter((x) => !x.done).length;
         b = Math.max(8e6, Math.min(CAP, (TOTAL - used) / left / 2));
       }
-      used += j.attempt(VARIANTS[r % VARIANTS.length], r, Math.min(b, Math.max(1e6, TOTAL - used)));
+      used += j.attempt(VARIANTS[r === 0 ? 0 : (r - 1 + (opt.off ?? 0)) % VARIANTS.length], r, Math.min(b, Math.max(1e6, TOTAL - used)));
     }
   }
   return jobs.map(render);
