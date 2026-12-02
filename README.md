@@ -32,9 +32,9 @@ young generation; peak RSS was ~180 MB.
 
 ## Results (this box, 1 process, wall time of the whole 10-puzzle set)
 * Easy sets (most of them): 2-3.5 s, 10/10.
-* Hold-out sets s25..s40 (160 puzzles, never used for tuning): 152/160 solved (worst set ~23 s). Previous version
+* Hold-out sets s25..s40 (160 puzzles, never used for tuning): 152/160 solved (worst set ~27 s with 4 sets running in parallel). Previous version
   (3ac5c93): 153/160. The failing puzzles (s25 x3, s28, s29 x2, s33, s40) are the stubborn tail.
-* The "hard" set (10 puzzles that the previous version could not solve; all 10 share one budget here): 3/10; run one
+* The "hard" set (10 puzzles that the previous version could not solve; all 10 share one budget here): 4/10; run one
   at a time with the full budget about 5-6 of them are solved (single attempts need 5-40M work units, the stubborn ones
   more than 100M, with high variance between seeds/parameters).
 * Two runs give byte-identical output (`diff -r`).
